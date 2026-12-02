@@ -1,0 +1,378 @@
+import torch
+import torch.nn as nn
+from torch.nn import LeakyReLU
+from .blocks import (
+    FCBlock,
+    Conv2Encoder,
+    WatermarkEmbedder,
+    WatermarkExtracter,
+    ReluBlock,
+)
+from distortions.frequency import TacotronSTFT, fixed_STFT
+import julius
+import torch.nn.functional as F
+from silero_vad import load_silero_vad
+from torchaudio.functional import resample as tf_resample
+from torchaudio.functional import (
+    fftconvolve,
+    add_noise,
+)
+
+import torchaudio
+from typing import Dict
+
+# Optional: set up a small constant
+EPS = 1e-9
+
+_RIR_CACHE: Dict[int, torch.Tensor] = {}  # sr -> rir
+
+
+def _get_rir(target_sr: int) -> torch.Tensor:
+    """Download/load the demo room impulse response, resampled to target_sr. Returns [1, T]."""
+    if target_sr in _RIR_CACHE:
+        return _RIR_CACHE[target_sr]
+
+    try:
+        from torchaudio.utils import download_asset
+
+        SAMPLE_RIR = download_asset(
+            "tutorial-assets/Lab41-SRI-VOiCES-rm1-impulse-mc01-stu-clo-8000hz.wav"
+        )
+        rir_raw, rir_sr = torchaudio.load(SAMPLE_RIR)
+    except Exception as e:
+        raise RuntimeError(f"failed to load RIR asset: {e}")
+
+    if rir_sr != target_sr:
+        rir_raw = tf_resample(rir_raw, rir_sr, target_sr)
+
+    rir = rir_raw[:, int(target_sr * 1.01) : int(target_sr * 1.3)]
+    rir = rir / torch.linalg.vector_norm(rir, ord=2)
+
+    _RIR_CACHE[target_sr] = rir
+    return rir
+
+
+
+
+class Encoder(nn.Module):
+    def __init__(self, process_config, model_config, train_config, msg_length):
+        super(Encoder, self).__init__()
+        self.name = "conv2"
+        self.win_dim = int((process_config["mel"]["n_fft"] / 2) + 1)
+        self.add_carrier_noise = False
+        self.block = model_config["conv2"]["block"]
+        self.layers_CE = model_config["conv2"]["layers_CE"]
+        self.EM_input_dim = model_config["conv2"]["hidden_dim"] + 3
+        self.layers_EM = model_config["conv2"]["layers_EM"]
+        self.n_fft = process_config["mel"]["n_fft"]
+        self.hop_length = process_config["mel"]["hop_length"]
+        self.win_length = process_config["mel"]["win_length"]
+        self.sampling_rate = process_config["audio"]["or_sample_rate"]
+        self.vad = load_silero_vad()
+        self.vad_threshold = 0.50
+        self.voice_prefilling = (
+            int(
+                (
+                    (process_config["audio"]["audio_prefilling"] + 0.05)
+                    * self.sampling_rate
+                )
+                // self.hop_length
+            )
+            - 1
+        )  # 204
+        self.delay_amt = int(
+            (train_config["watermark"]["delay_amt_second"] * self.sampling_rate)
+            // self.hop_length
+            + 1
+        )  # 51
+        self.future_amt = (
+            int(
+                (train_config["watermark"]["future_amt_second"] * self.sampling_rate)
+                // self.hop_length
+                + 1
+            )
+            - 1
+        )  # 50
+        self.power = 1.0
+        # First sample that can carry a watermark: the prefill plus the
+        # look-ahead gap. Derived from the same config the chunk loop uses so
+        # it tracks changes to audio_prefilling / delay / future amounts.
+        self.offset_samples = (
+            self.voice_prefilling + self.future_amt - 1
+        ) * self.hop_length
+
+
+        # MLP for the input wm
+        # self.msg_linear_in = FCBlock(msg_length, self.win_dim, activation=LeakyReLU(inplace=True))
+        self.msg_linear_in = FCBlock(
+            msg_length, self.win_dim // 2, activation=LeakyReLU(inplace=True)
+        )
+
+        # stft transform
+        self.stft = fixed_STFT(
+            process_config["mel"]["n_fft"],
+            process_config["mel"]["hop_length"],
+            process_config["mel"]["win_length"],
+        )
+
+        self.ENc = Conv2Encoder(
+            input_channel=2,
+            hidden_dim=model_config["conv2"]["hidden_dim"],
+            block=self.block,
+            n_layers=self.layers_CE,
+        )
+
+        self.EM = WatermarkEmbedder(
+            input_channel=self.EM_input_dim,
+            hidden_dim=model_config["conv2"]["hidden_dim"],
+            block=self.block,
+            n_layers=self.layers_EM,
+        )
+
+    def pad_w_zero_stft(self, input_stft, watermark_stft, voice_prefilling):
+        """
+        Pad the watermarked stft output with zeros on the left + right,
+        respecting future_amt and chunk-based offsets.
+        """
+
+        zeros_right_len = (
+            input_stft.shape[3]
+            - watermark_stft.shape[3]
+            - (voice_prefilling + self.future_amt)
+        )
+        if zeros_right_len < 0:
+            # Edge case: won't happen if chunking logic is correct, but just to be safe
+            zeros_right_len = 0
+
+        zeros_left = torch.zeros_like(
+            input_stft[:, :, :, : voice_prefilling + self.future_amt]
+        )
+        zeros_right = torch.zeros_like(input_stft[:, :, :, :zeros_right_len])
+
+        actual_watermark = (
+            torch.cat([zeros_left, watermark_stft, zeros_right], dim=3) + EPS
+        )
+        return actual_watermark, zeros_right
+
+    def forward(self, x, msg, global_step):
+        self.stft.num_samples = x.shape[-1]
+        _, _, stft_result = self.stft.transform(x)
+        # Evaluate how many chunks we can process
+        # 2s input + 0.5s calculation delay
+        # 2.00*16000 = 32000
+        # 32800 // hop_length + 1 = 201 center=True
+        # 0.5s*16000 = 8000
+        # 8000 // hop_length + 1 = 51 center=True
+        # Predict future 0.5s watermark
+        # 0.5*16000 = 8000
+        # 8000 // hop_length + 1 =51
+        if (
+            int(
+                (stft_result.shape[-1] - (self.voice_prefilling + self.future_amt))
+                / self.delay_amt
+            )
+            <= 0
+        ):
+            return None  # Not enough frames for a chunk
+
+        list_of_watermarks = []
+        for i in range(
+            int(
+                (stft_result.shape[-1] - (self.voice_prefilling + self.future_amt))
+                / self.delay_amt
+            )
+        ):
+            carrier_encoded = self.ENc(
+                stft_result[
+                    :,
+                    :,
+                    :,
+                    i * self.delay_amt : self.voice_prefilling + i * self.delay_amt,
+                ]
+            )
+            # torch.Size([B, 1, 81])
+            # torch.Size([B, 81, 1])
+            # torch.Size([B, 1, 81, 1])
+            # torch.Size([B, 1, 162, 201])
+            watermark_encoded = (
+                self.msg_linear_in(msg)
+                .transpose(1, 2)
+                .unsqueeze(1)
+                .repeat(1, 1, 2, carrier_encoded.shape[3])
+            )
+            # watermark_encoded = self.msg_linear_in(msg).transpose(1, 2).unsqueeze(1).repeat(1, 1, 1,
+            #                                                                                 carrier_encoded.shape[3])
+
+            concatenated_feature = torch.cat(
+                (
+                    carrier_encoded,
+                    stft_result[
+                        :,
+                        :,
+                        :,
+                        i * self.delay_amt : self.voice_prefilling + i * self.delay_amt,
+                    ],
+                    watermark_encoded,
+                ),
+                dim=1,
+            )
+            # [B, 2, bins, length]
+            # Embed the watermark
+            carrier_watermarked = self.EM(concatenated_feature)
+            # Append both the watermark chunk and the pilot segment
+            list_of_watermarks.append(carrier_watermarked)
+
+        if len(list_of_watermarks) > 0:
+            watermark = torch.cat(list_of_watermarks, dim=-1)
+            all_watermark_stft, zeros_right = self.pad_w_zero_stft(
+                stft_result, watermark, self.voice_prefilling
+            )
+            del list_of_watermarks
+            all_watermark_stft = all_watermark_stft + 0.0000001
+
+            # Recompute magnitude & phase
+            real_part = all_watermark_stft[:, 0, :, :]
+            imag_part = all_watermark_stft[:, 1, :, :]
+            spect = torch.sqrt(real_part**2 + imag_part**2)
+            phase = torch.atan2(imag_part, real_part)
+
+            y = self.stft.inverse(spect, phase).squeeze(1)
+            del spect, phase, real_part, imag_part, all_watermark_stft
+
+            with torch.no_grad():
+                # Chunk-level speech probabilities, [B, C]
+                batch_chunk_probs = self.vad.audio_forward(x, sr=self.sampling_rate)
+            p = batch_chunk_probs.to(device=y.device, dtype=y.dtype)
+
+            # Plain silero VAD: hard threshold at 0.5, no soft step, no
+            # smoothing/dilation, no amplitude-driven floor. silero emits one
+            # probability per 512-sample chunk, so the mask expands by 512.
+            chunk_mask = (p > self.vad_threshold).to(y.dtype)  # [B, C]
+            sample_masks = torch.repeat_interleave(chunk_mask, 512, dim=1)
+            # the last chunk is zero-padded by silero, so trim to the audio
+            if sample_masks.shape[-1] < self.stft.num_samples:
+                sample_masks = F.pad(
+                    sample_masks,
+                    (0, self.stft.num_samples - sample_masks.shape[-1]),
+                )
+            sample_masks = sample_masks[:, : self.stft.num_samples]
+
+            masked_y = y * sample_masks
+
+            return masked_y, zeros_right.shape[-1]
+        else:
+            print("Not enough watermarking!!!!")
+            return None
+
+
+class Decoder(nn.Module):
+    def __init__(self, process_config, model_config, train_config, msg_length):
+        super(Decoder, self).__init__()
+        self.original_sample_rate = process_config["audio"]["or_sample_rate"]
+        self.mel_transform = TacotronSTFT(
+            filter_length=process_config["mel"]["n_fft"],
+            hop_length=process_config["mel"]["hop_length"],
+            win_length=process_config["mel"]["win_length"],
+        )
+        self.win_dim = int((process_config["mel"]["n_fft"] / 2) + 1)
+        self.hop_length = process_config["mel"]["hop_length"]
+        self.distortion = train_config["optimize"]["distortion"]
+        self.cutoff_freq_low = 300
+        self.cutoff_freq_high = 3400
+        self.block = model_config["conv2"]["block"]
+        self.EX = WatermarkExtracter(
+            input_channel=2,
+            hidden_dim=model_config["conv2"]["hidden_dim"],
+            block=self.block,
+        )
+        self.stft = fixed_STFT(
+            process_config["mel"]["n_fft"],
+            process_config["mel"]["hop_length"],
+            process_config["mel"]["win_length"],
+        )
+
+        # self.msg_linear_out = FCBlock(self.win_dim, msg_length, activation=LeakyReLU(inplace=True))
+        self.msg_linear_out = FCBlock(
+            self.win_dim // 2, msg_length, activation=LeakyReLU(inplace=True)
+        )
+
+    def forward(self, y, global_step=1):
+        y_identity = y
+        if self.distortion:
+            # Telephony channel, baseline order: room response, then
+            # background noise, then band-limiting.
+            rir = _get_rir(self.original_sample_rate).to(y.device)
+            # mode="same" is centred, so this is acausal: ~145 ms of
+            # reverberation lands before the sound that caused it, and the
+            # signal shifts by the same amount. Kept deliberately to match the
+            # recipe behind the best checkpoint; mode="full" truncated to
+            # y.shape[-1] is the physically correct alternative.
+            rir_applied = fftconvolve(y, rir, mode="same")
+            snr_db = torch.randint(20, 26, (1,), device=y.device)
+            bg_added = add_noise(rir_applied, torch.randn_like(y), snr_db)
+
+            y_d = julius.bandpass_filter(
+                bg_added,
+                cutoff_low=self.cutoff_freq_low / self.original_sample_rate,
+                cutoff_high=self.cutoff_freq_high / self.original_sample_rate,
+            )
+
+        else:
+            y_d = y
+
+        spect, phase, stft_result = self.stft.transform(y_d.squeeze(1))
+        extracted_wm = self.EX(stft_result).squeeze(1)  # (B, win_dim, length)
+        # Explicitly split the 162-dim vector into two halves of 81-dim each
+        low, high = extracted_wm.chunk(
+            2, dim=1
+        )  # each has shape [B, win_dim / 2, length]
+        low_msg = torch.mean(low, dim=2, keepdim=True).transpose(1, 2)
+        high_msg = torch.mean(high, dim=2, keepdim=True).transpose(1, 2)
+        msg_avg = (
+            low_msg + high_msg
+        ) / 2  # Average the two halves -> shape: [B, 1, 81]
+        # msg = torch.mean(extracted_wm, dim=2, keepdim=True).transpose(1,2)
+        # msg = self.msg_linear_out(msg)
+        msg = self.msg_linear_out(msg_avg)
+
+        _, _, stft_result_identity = self.stft.transform(y_identity)
+        extracted_wm_identity = self.EX(stft_result_identity).squeeze(1)
+        low_identity, high_identity = extracted_wm_identity.chunk(
+            2, dim=1
+        )  # each has shape [B, win_dim / 2, length]
+        low_msg_identity = torch.mean(low_identity, dim=2, keepdim=True).transpose(1, 2)
+        high_msg_identity = torch.mean(high_identity, dim=2, keepdim=True).transpose(
+            1, 2
+        )
+        msg_avg_identity = (
+            low_msg_identity + high_msg_identity
+        ) / 2  # Average the two halves -> shape: [B, 1, 81]
+        # msg_identity = torch.mean(extracted_wm_identity,dim=2, keepdim=True).transpose(1,2)
+        # msg_identity = self.msg_linear_out(msg_identity)
+        msg_identity = self.msg_linear_out(msg_avg_identity)
+        del stft_result, stft_result_identity, extracted_wm, extracted_wm_identity
+        return msg, msg_identity
+
+
+class Discriminator(nn.Module):
+    def __init__(self, process_config):
+        super(Discriminator, self).__init__()
+        self.conv = nn.Sequential(
+            ReluBlock(2, 16, 3, 1, 1),
+            ReluBlock(16, 32, 3, 1, 1),
+            ReluBlock(32, 64, 3, 1, 1),
+            nn.AdaptiveAvgPool2d(output_size=(1, 1)),
+        )
+        self.linear = nn.Linear(64, 1)
+        self.stft = fixed_STFT(
+            process_config["mel"]["n_fft"],
+            process_config["mel"]["hop_length"],
+            process_config["mel"]["win_length"],
+        )
+
+    def forward(self, x):
+        _, _, stft_result = self.stft.transform(x)
+        x = self.conv(stft_result)
+        x = x.squeeze(2).squeeze(2)
+        x = self.linear(x)
+        return x

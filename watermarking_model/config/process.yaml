@@ -1,0 +1,20 @@
+audio:
+  or_sample_rate: 16000
+  sample_rate: 16000
+#  sample_rate: 22050
+  win_len: 256
+  max_len: 176000
+  data_percentage: 1.0
+  audio_prefilling: 2.00
+
+
+#mel:
+#  n_fft: 1024
+#  hop_length: 256
+#  win_length: 1024
+
+mel:
+  n_fft: 322
+#  n_fft: 320
+  hop_length: 160
+  win_length: 322

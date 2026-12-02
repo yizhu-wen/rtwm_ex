@@ -1,0 +1,18 @@
+\begin{table}[t]
+\centering
+\caption{Imperceptibility of the embedded watermark, averaged over the four
+evaluation corpora. SNR is speech power over watermark power; PESQ is ITU-T
+P.862 wideband. Payload is the message size each detector recovers.}
+\label{tab:imperceptibility}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Method} & \textbf{Payload (bits)} & \textbf{SNR (dB)} & \textbf{PESQ} \\
+\midrule
+RT-SW (ours) & 10 & 40.22 & 4.163 \\
+AudioSeal & 16 & 27.26 & 4.426 \\
+WavMark & 16 & 36.61 & 4.154 \\
+Timbre & 10 & 27.47 & 3.697 \\
+SilentCipher & 40 & 49.01 & 4.590 \\
+\bottomrule
+\end{tabular}
+\end{table}

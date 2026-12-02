@@ -1,0 +1,15 @@
+# Verified against the `timbrewm` conda env (Python 3.11, CUDA 12.8).
+# Install torch/torchaudio first, matched to your CUDA version:
+#   pip install torch==2.7.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cu128
+torch==2.7.1
+torchaudio==2.7.1
+
+julius==0.2.8
+librosa==0.9.2
+numpy==1.26.4
+PyYAML==6.0.3
+rich==15.0.0
+scipy==1.11.4
+silero-vad==6.2.1
+soundfile==0.14.0
+wandb==0.29.0
